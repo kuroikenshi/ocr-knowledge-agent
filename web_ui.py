@@ -35,6 +35,8 @@ MAX_ENTRIES = 50
 entries: list = []
 sse_listeners: list = []
 entry_id_counter = 0
+ocr_ready = False           # becomes True after first get_ocr() succeeds
+hotkey_ok = False           # True if global hotkey registered successfully
 
 
 def push_event(event_type: str, data: dict) -> None:
@@ -145,15 +147,18 @@ def _push_list_update() -> None:
 
 def hotkey_listener() -> None:
     """Simple global hotkey using 'keyboard' library."""
+    global hotkey_ok
     try:
         import keyboard
         keyboard.add_hotkey("ctrl+alt+shift+c", lambda: _hotkey_queue.put("capture"))
+        hotkey_ok = True
         logger.info("Hotkey registered: Ctrl+Alt+Shift+C")
-        keyboard.wait()  # block forever
+        push_event("status", {"ocr_ready": ocr_ready, "hotkey_ok": True})
+        keyboard.wait()
     except ImportError:
         logger.warning("keyboard library not installed — use web button instead")
     except Exception as e:
-        logger.warning("Hotkey unavailable: %s — use web button instead", e)
+        logger.warning("Hotkey unavailable (may need admin): %s", e)
 
 
 # ── Flask routes ─────────────────────────────────────────────
@@ -197,15 +202,19 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
 .modal .close{position:fixed;top:16px;right:24px;font-size:32px;color:#fff;cursor:pointer;width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,255,255,.1)}
 .modal .close:hover{background:rgba(255,255,255,.25)}
 .modal .caption{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);color:#8b949e;font-size:13px;background:rgba(0,0,0,.6);padding:6px 16px;border-radius:12px;max-width:80vw}
+.badge-pulse{font-size:11px;font-weight:normal;padding:2px 8px;border-radius:10px;margin-left:8px;background:#1a2332;color:#58a6ff;animation:pulse 1.5s infinite}
+.badge-ok{background:#1a2a1f;color:#3fb950;animation:none}
+.badge-warn{background:#2a1f1a;color:#d2991d;animation:none}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
 </style>
 </head>
 <body>
 
 <div class="header">
-  <h1>OCR Knowledge Agent</h1>
+  <h1>OCR Knowledge Agent <span id="ocr-badge" class="badge-pulse">loading OCR...</span></h1>
   <div class="actions">
-    <span class="hint">Ctrl+Alt+Shift+C or</span>
-    <button class="btn btn-capture" onclick="capture()">Capture</button>
+    <span id="hotkey-hint" class="hint">Ctrl+Alt+Shift+C or</span>
+    <button id="btn-capture" class="btn btn-capture" onclick="capture()" disabled>Please wait...</button>
   </div>
 </div>
 
@@ -259,7 +268,26 @@ function render(){
   c.innerHTML=h;
 }
 
+function updateStatus(data){
+  const badge=document.getElementById("ocr-badge");
+  const hint=document.getElementById("hotkey-hint");
+  const btn=document.getElementById("btn-capture");
+
+  if(data.ocr_ready){
+    badge.textContent="ready";
+    badge.className="badge-ok";
+    btn.disabled=false;
+    btn.textContent="Capture";
+  }
+  if(data.hotkey_ok){
+    hint.textContent="Ctrl+Alt+Shift+C or";
+  } else if(data.ocr_ready) {
+    hint.textContent="(no hotkey)";
+  }
+}
+
 const es=new EventSource("/stream");
+es.addEventListener("status",function(e){updateStatus(JSON.parse(e.data))});
 es.addEventListener("list_update",function(e){allEntries=JSON.parse(e.data).entries;render()});
 es.addEventListener("capture_done",function(e){console.log("done:",JSON.parse(e.data).id)});
 es.onerror=function(){console.log("SSE reconnect...")};
@@ -279,6 +307,10 @@ def stream():
     sse_listeners.append(q)
 
     def generate():
+        # Send current status first
+        status = {"ocr_ready": ocr_ready, "hotkey_ok": hotkey_ok}
+        yield f"event: status\ndata: {json.dumps(status)}\n\n"
+
         current = {"entries": []}
         for e in entries[:MAX_ENTRIES]:
             current["entries"].append({
@@ -312,6 +344,16 @@ def api_capture():
 # ── Main ─────────────────────────────────────────────────────
 
 def main():
+    global ocr_ready
+    logger.info("Pre-loading OCR model (this takes ~15s on first run)...")
+    try:
+        from ocr_engine import get_ocr
+        get_ocr(lang="ch")  # force model load now
+        ocr_ready = True
+        logger.info("OCR model ready")
+    except Exception as e:
+        logger.error("OCR pre-load failed: %s", e)
+
     # Hotkey thread
     threading.Thread(target=hotkey_listener, daemon=True, name="Hotkey").start()
 
