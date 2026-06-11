@@ -46,7 +46,9 @@ def get_ocr(lang: str = "ch"):
         _ocr_instance = PaddleOCR(
             use_textline_orientation=False,
             lang=lang,
-            enable_mkldnn=False,  # CRITICAL: avoid oneDNN crash on Windows
+            enable_mkldnn=False,
+            text_detection_model_name="PP-OCRv5_mobile_det",
+            text_recognition_model_name="PP-OCRv5_mobile_rec",
         )
     return _ocr_instance
 

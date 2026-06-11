@@ -30,9 +30,11 @@ def get_ocr(lang: str = "ch"):
         _ocr_instance = PaddleOCR(
             use_textline_orientation=False,
             lang=lang,
-            enable_mkldnn=False,  # CRITICAL: avoid oneDNN crash on this Windows machine
+            enable_mkldnn=False,
+            text_detection_model_name="PP-OCRv5_mobile_det",
+            text_recognition_model_name="PP-OCRv5_mobile_rec",
         )
-        logger.info("PaddleOCR initialised (lang=%s, mkldnn=off)", lang)
+        logger.info("PaddleOCR initialised (lang=%s, mobile, mkldnn=off)", lang)
     return _ocr_instance
 
 
