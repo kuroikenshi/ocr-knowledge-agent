@@ -1,7 +1,11 @@
-"""PaddleOCR singleton wrapper for text extraction."""
-import logging
-from typing import List, Optional
+"""PaddleOCR singleton wrapper for text extraction.
 
+Compatible with PaddleOCR v3.x (predict API).
+"""
+import logging
+from typing import List
+
+import numpy as np
 from PIL import Image
 
 logger = logging.getLogger(__name__)
@@ -9,7 +13,7 @@ logger = logging.getLogger(__name__)
 _ocr_instance = None
 
 
-def get_ocr(lang: str = "ch", use_angle_cls: bool = True):
+def get_ocr(lang: str = "ch", use_doc_orientation_classify: bool = True):
     """
     Lazy-load PaddleOCR singleton. First call initialises the model.
     Subsequent calls return the cached instance.
@@ -17,27 +21,34 @@ def get_ocr(lang: str = "ch", use_angle_cls: bool = True):
     global _ocr_instance
     if _ocr_instance is None:
         from paddleocr import PaddleOCR
-        _ocr_instance = PaddleOCR(lang=lang, use_angle_cls=use_angle_cls)
+        _ocr_instance = PaddleOCR(
+            lang=lang,
+            use_doc_orientation_classify=use_doc_orientation_classify,
+        )
         logger.info("PaddleOCR initialised (lang=%s)", lang)
     return _ocr_instance
 
 
-def ocr_image(image: Image.Image, lang: str = "ch", use_angle_cls: bool = True) -> str:
+def ocr_image(
+    image: Image.Image,
+    lang: str = "ch",
+    use_doc_orientation_classify: bool = True,
+) -> str:
     """
     Extract text from a PIL Image using PaddleOCR.
 
     Args:
         image: PIL Image in RGB mode.
         lang: OCR language code ('ch' for Chinese/English mixed).
-        use_angle_cls: Enable angle classification for rotated text.
+        use_doc_orientation_classify: Enable document orientation classification.
 
     Returns:
         Extracted text as a single string with lines joined by newlines.
         Returns empty string if OCR fails or finds nothing.
     """
     try:
-        ocr = get_ocr(lang=lang, use_angle_cls=use_angle_cls)
-        results = ocr.ocr(image, cls=True)
+        ocr = get_ocr(lang=lang, use_doc_orientation_classify=use_doc_orientation_classify)
+        results = ocr.ocr(np.array(image))
 
         if not results or not results[0]:
             return ""
@@ -59,7 +70,9 @@ def ocr_image(image: Image.Image, lang: str = "ch", use_angle_cls: bool = True) 
 
 
 def ocr_image_with_confidence(
-    image: Image.Image, lang: str = "ch", use_angle_cls: bool = True
+    image: Image.Image,
+    lang: str = "ch",
+    use_doc_orientation_classify: bool = True,
 ) -> List[dict]:
     """
     Extract text with per-line confidence scores.
@@ -69,8 +82,8 @@ def ocr_image_with_confidence(
         Empty list on failure.
     """
     try:
-        ocr = get_ocr(lang=lang, use_angle_cls=use_angle_cls)
-        results = ocr.ocr(image, cls=True)
+        ocr = get_ocr(lang=lang, use_doc_orientation_classify=use_doc_orientation_classify)
+        results = ocr.ocr(np.array(image))
 
         if not results or not results[0]:
             return []
