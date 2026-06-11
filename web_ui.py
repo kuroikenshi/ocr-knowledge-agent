@@ -1,0 +1,326 @@
+"""
+OCR Knowledge Agent — Web UI
+
+Flask + SSE real-time screenshot feedback viewer.
+    python web_ui.py
+    → open http://localhost:8088
+    → click "Capture" or press Ctrl+Alt+Shift+C
+"""
+import base64
+import io
+import json
+import logging
+import queue
+import threading
+import time
+from datetime import datetime
+from typing import Optional
+
+import flask
+from flask import Flask, Response, request, jsonify
+
+from config import load_config
+from window_monitor import get_foreground_window
+from screen_capture import capture_window
+from ocr_engine import ocr_image
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__)
+
+# ── In-memory state ──────────────────────────────────────────
+
+MAX_ENTRIES = 50
+entries: list = []
+sse_listeners: list = []
+entry_id_counter = 0
+
+
+def push_event(event_type: str, data: dict) -> None:
+    payload = json.dumps(data, ensure_ascii=False)
+    dead = []
+    for q in sse_listeners:
+        try:
+            q.put_nowait(f"event: {event_type}\ndata: {payload}\n\n")
+        except Exception:
+            dead.append(q)
+    for q in dead:
+        sse_listeners.remove(q)
+
+
+# ── Capture worker ───────────────────────────────────────────
+
+_hotkey_queue: queue.Queue = queue.Queue()
+
+
+def capture_worker() -> None:
+    global entry_id_counter
+    config = load_config()
+    max_width = config.get("capture", {}).get("max_image_width", 1920)
+
+    while True:
+        try:
+            trigger = _hotkey_queue.get(timeout=60)
+        except queue.Empty:
+            continue
+
+        try:
+            entry_id_counter += 1
+            eid = entry_id_counter
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            # Push placeholder
+            entries.insert(0, {
+                "id": eid, "time": now, "thumb_b64": "",
+                "text": "", "status": "capturing", "full_b64": "",
+            })
+            if len(entries) > MAX_ENTRIES:
+                entries.pop()
+            _push_list_update()
+
+            # Capture
+            hwnd = get_foreground_window()
+            img = capture_window(hwnd, max_width=max_width)
+            if img is None:
+                _update_entry(eid, status="error", text="Window capture failed")
+                continue
+
+            # Thumbnail (150px wide)
+            thumb = img.copy()
+            ratio = 150 / img.width
+            thumb = thumb.resize((150, int(img.height * ratio)))
+            buf = io.BytesIO()
+            thumb.save(buf, format="JPEG", quality=55)
+            thumb_b64 = base64.b64encode(buf.getvalue()).decode()
+            _update_entry(eid, thumb_b64=thumb_b64, status="ocr_ing")
+
+            # OCR (in background-like fashion — but we do it synchronously)
+            _push_list_update()
+            text = ocr_image(img)
+            result_text = text[:500] if text else "(no text detected)"
+            _update_entry(eid, status="done", text=result_text)
+
+            # Full image for modal
+            buf2 = io.BytesIO()
+            img.save(buf2, format="JPEG", quality=80)
+            _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
+
+            push_event("capture_done", {"id": eid})
+
+        except Exception as e:
+            logger.exception("Capture error")
+            entry_id_counter += 1
+            entries.insert(0, {
+                "id": entry_id_counter,
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "thumb_b64": "", "text": str(e)[:200],
+                "status": "error", "full_b64": "",
+            })
+            _push_list_update()
+
+
+def _update_entry(eid: int, **kwargs) -> None:
+    for e in entries:
+        if e["id"] == eid:
+            e.update(kwargs)
+            break
+    _push_list_update()
+
+
+def _push_list_update() -> None:
+    data = []
+    for e in entries[:MAX_ENTRIES]:
+        data.append({
+            "id": e["id"], "time": e["time"],
+            "thumb_b64": e.get("thumb_b64", ""),
+            "text": e.get("text", "")[:200],
+            "status": e.get("status", "unknown"),
+            "full_b64": e.get("full_b64", ""),
+        })
+    push_event("list_update", {"entries": data})
+
+
+# ── Global hotkey ────────────────────────────────────────────
+
+def hotkey_listener() -> None:
+    """Simple global hotkey using 'keyboard' library."""
+    try:
+        import keyboard
+        keyboard.add_hotkey("ctrl+alt+shift+c", lambda: _hotkey_queue.put("capture"))
+        logger.info("Hotkey registered: Ctrl+Alt+Shift+C")
+        keyboard.wait()  # block forever
+    except ImportError:
+        logger.warning("keyboard library not installed — use web button instead")
+    except Exception as e:
+        logger.warning("Hotkey unavailable: %s — use web button instead", e)
+
+
+# ── Flask routes ─────────────────────────────────────────────
+
+HTML_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OCR Knowledge Agent</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;min-height:100vh}
+.header{background:#161b22;border-bottom:1px solid #30363d;padding:14px 24px;position:sticky;top:0;z-index:10;display:flex;align-items:center;justify-content:space-between}
+.header h1{font-size:18px;color:#58a6ff}
+.header .actions{display:flex;gap:12px;align-items:center}
+.header .hint{font-size:12px;color:#8b949e}
+.btn{padding:8px 18px;border-radius:6px;border:1px solid #30363d;background:#21262d;color:#c9d1d9;cursor:pointer;font-size:13px;font-family:inherit}
+.btn:hover{background:#30363d;border-color:#58a6ff}
+.btn-capture{background:#1f6feb22;border-color:#1f6feb;color:#58a6ff;font-weight:bold}
+.btn-capture:hover{background:#1f6feb44}
+.container{max-width:900px;margin:0 auto;padding:20px}
+.empty{text-align:center;padding:80px 20px;color:#484f58}
+.empty p{margin-top:12px;font-size:14px}
+.card{background:#161b22;border:1px solid #30363d;border-radius:8px;margin-bottom:10px;display:flex;overflow:hidden;transition:border-color .2s}
+.card:hover{border-color:#58a6ff}
+.card .thumb{width:150px;min-height:80px;background:#0d1117;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;border-right:1px solid #30363d}
+.card .thumb img{width:100%;display:block}
+.card .thumb .placeholder{color:#30363d;font-size:28px}
+.card .info{padding:12px 16px;flex:1;min-width:0}
+.card .info .time{font-size:12px;color:#8b949e;margin-bottom:4px}
+.card .info .text{font-size:13px;color:#c9d1d9;line-height:1.5;white-space:pre-wrap;word-break:break-all;max-height:72px;overflow:hidden}
+.badge{font-size:11px;padding:2px 8px;border-radius:10px;display:inline-block;margin-bottom:6px;font-weight:bold}
+.badge-capturing{background:#1f2430;color:#8b949e}
+.badge-ocr_ing{background:#1a2332;color:#58a6ff}
+.badge-done{background:#1a2a1f;color:#3fb950}
+.badge-error{background:#2a1a1a;color:#f85149}
+.modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.88);z-index:100;justify-content:center;align-items:center}
+.modal.show{display:flex}
+.modal img{max-width:95vw;max-height:88vh;border-radius:4px}
+.modal .close{position:fixed;top:16px;right:24px;font-size:32px;color:#fff;cursor:pointer;width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:rgba(255,255,255,.1)}
+.modal .close:hover{background:rgba(255,255,255,.25)}
+.modal .caption{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);color:#8b949e;font-size:13px;background:rgba(0,0,0,.6);padding:6px 16px;border-radius:12px;max-width:80vw}
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>OCR Knowledge Agent</h1>
+  <div class="actions">
+    <span class="hint">Ctrl+Alt+Shift+C or</span>
+    <button class="btn btn-capture" onclick="capture()">Capture</button>
+  </div>
+</div>
+
+<div class="container" id="list"></div>
+
+<div class="modal" id="modal">
+  <div class="close" onclick="closeModal()">&#x2715;</div>
+  <img id="modal-img" src="">
+  <div class="caption" id="modal-caption"></div>
+</div>
+
+<script>
+let allEntries = [];
+const labels = {capturing:"Capturing...",ocr_ing:"OCR running...",done:"Done",error:"Failed"};
+const badgeCls = {capturing:"badge-capturing",ocr_ing:"badge-ocr_ing",done:"badge-done",error:"badge-error"};
+
+function closeModal(){document.getElementById("modal").classList.remove("show");document.getElementById("modal-img").src=""}
+document.getElementById("modal").addEventListener("click",function(e){if(e.target===this)closeModal()});
+document.addEventListener("keydown",function(e){if(e.key==="Escape")closeModal()});
+
+function openModal(id){
+  const e=allEntries.find(x=>x.id===id);
+  if(!e||!e.full_b64)return;
+  document.getElementById("modal-img").src="data:image/jpeg;base64,"+e.full_b64;
+  document.getElementById("modal-caption").textContent=e.time+" | "+(e.text||"").substring(0,120);
+  document.getElementById("modal").classList.add("show");
+}
+
+function capture(){
+  fetch("/api/capture",{method:"POST"}).then(r=>r.json()).then(d=>console.log("capture:",d));
+}
+
+function render(){
+  const c=document.getElementById("list");
+  if(!allEntries.length){
+    c.innerHTML='<div class="empty"><p>^^<br><br>Click <b>Capture</b> or press <b>Ctrl+Alt+Shift+C</b></p></div>';
+    return;
+  }
+  let h="";
+  for(const e of allEntries.slice(0,50)){
+    h+='<div class="card">'
+      +'<div class="thumb" onclick="openModal('+e.id+')">'
+      +(e.thumb_b64?'<img src="data:image/jpeg;base64,'+e.thumb_b64+'">':'<span class="placeholder">...</span>')
+      +'</div>'
+      +'<div class="info">'
+      +'<span class="badge '+(badgeCls[e.status]||"")+'">'+(labels[e.status]||e.status)+'</span>'
+      +'<div class="time">'+e.time+'</div>'
+      +'<div class="text">'+(e.text||(e.status==="done"?"(no text)":"..."))+'</div>'
+      +'</div></div>';
+  }
+  c.innerHTML=h;
+}
+
+const es=new EventSource("/stream");
+es.addEventListener("list_update",function(e){allEntries=JSON.parse(e.data).entries;render()});
+es.addEventListener("capture_done",function(e){console.log("done:",JSON.parse(e.data).id)});
+es.onerror=function(){console.log("SSE reconnect...")};
+</script>
+</body>
+</html>"""
+
+
+@app.route("/")
+def index():
+    return HTML_TEMPLATE
+
+
+@app.route("/stream")
+def stream():
+    q = queue.Queue()
+    sse_listeners.append(q)
+
+    def generate():
+        current = {"entries": []}
+        for e in entries[:MAX_ENTRIES]:
+            current["entries"].append({
+                "id": e["id"], "time": e["time"],
+                "thumb_b64": e.get("thumb_b64", ""),
+                "text": e.get("text", "")[:200],
+                "status": e.get("status", "unknown"),
+                "full_b64": e.get("full_b64", ""),
+            })
+        yield f"event: list_update\ndata: {json.dumps(current, ensure_ascii=False)}\n\n"
+
+        while True:
+            try:
+                msg = q.get(timeout=30)
+                yield msg
+            except queue.Empty:
+                yield ": keepalive\n\n"
+
+    response = Response(generate(), mimetype="text/event-stream")
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["X-Accel-Buffering"] = "no"
+    return response
+
+
+@app.route("/api/capture", methods=["POST"])
+def api_capture():
+    _hotkey_queue.put("capture")
+    return jsonify({"ok": True, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+
+
+# ── Main ─────────────────────────────────────────────────────
+
+def main():
+    # Hotkey thread
+    threading.Thread(target=hotkey_listener, daemon=True, name="Hotkey").start()
+
+    # Capture worker thread
+    threading.Thread(target=capture_worker, daemon=True, name="CaptureWorker").start()
+
+    logger.info("Starting at http://localhost:8088")
+    app.run(host="0.0.0.0", port=8088, debug=False, threaded=True)
+
+
+if __name__ == "__main__":
+    main()
