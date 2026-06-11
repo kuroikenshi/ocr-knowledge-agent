@@ -56,6 +56,35 @@ def push_event(event_type: str, data: dict) -> None:
 _hotkey_queue: queue.Queue = queue.Queue()
 
 
+def process_one_capture(eid: int, now: str, img, max_width: int) -> None:
+    """Process a single capture in its own thread so the worker stays responsive."""
+    try:
+        # Thumbnail
+        thumb = img.copy()
+        ratio = 150 / img.width
+        thumb = thumb.resize((150, int(img.height * ratio)))
+        buf = io.BytesIO()
+        thumb.save(buf, format="JPEG", quality=55)
+        thumb_b64 = base64.b64encode(buf.getvalue()).decode()
+        _update_entry(eid, thumb_b64=thumb_b64, status="ocr_ing")
+
+        # OCR
+        text = ocr_image(img)
+        result_text = text[:500] if text else "(no text detected)"
+        _update_entry(eid, status="done", text=result_text)
+
+        # Full image for modal
+        buf2 = io.BytesIO()
+        img.save(buf2, format="JPEG", quality=80)
+        _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
+
+        push_event("capture_done", {"id": eid})
+
+    except Exception as e:
+        logger.exception("Capture error")
+        _update_entry(eid, status="error", text=str(e)[:200])
+
+
 def capture_worker() -> None:
     global entry_id_counter
     config = load_config()
@@ -67,59 +96,39 @@ def capture_worker() -> None:
         except queue.Empty:
             continue
 
+        entry_id_counter += 1
+        eid = entry_id_counter
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # Push placeholder card immediately
+        entries.insert(0, {
+            "id": eid, "time": now, "thumb_b64": "",
+            "text": "", "status": "capturing", "full_b64": "",
+        })
+        if len(entries) > MAX_ENTRIES:
+            entries.pop()
+        _push_list_update()
+
         try:
-            entry_id_counter += 1
-            eid = entry_id_counter
-            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-            # Push placeholder
-            entries.insert(0, {
-                "id": eid, "time": now, "thumb_b64": "",
-                "text": "", "status": "capturing", "full_b64": "",
-            })
-            if len(entries) > MAX_ENTRIES:
-                entries.pop()
-            _push_list_update()
-
-            # Capture
+            # Capture screenshot (fast, ~100ms)
             hwnd = get_foreground_window()
             img = capture_window(hwnd, max_width=max_width)
             if img is None:
                 _update_entry(eid, status="error", text="Window capture failed")
                 continue
 
-            # Thumbnail (150px wide)
-            thumb = img.copy()
-            ratio = 150 / img.width
-            thumb = thumb.resize((150, int(img.height * ratio)))
-            buf = io.BytesIO()
-            thumb.save(buf, format="JPEG", quality=55)
-            thumb_b64 = base64.b64encode(buf.getvalue()).decode()
-            _update_entry(eid, thumb_b64=thumb_b64, status="ocr_ing")
-
-            # OCR (in background-like fashion — but we do it synchronously)
-            _push_list_update()
-            text = ocr_image(img)
-            result_text = text[:500] if text else "(no text detected)"
-            _update_entry(eid, status="done", text=result_text)
-
-            # Full image for modal
-            buf2 = io.BytesIO()
-            img.save(buf2, format="JPEG", quality=80)
-            _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
-
-            push_event("capture_done", {"id": eid})
+            # Spawn thread for OCR+thumbnail (slow, ~5-10s)
+            # Worker stays free to handle next trigger
+            threading.Thread(
+                target=process_one_capture,
+                args=(eid, now, img, max_width),
+                daemon=True,
+                name=f"Capture-{eid}",
+            ).start()
 
         except Exception as e:
             logger.exception("Capture error")
-            entry_id_counter += 1
-            entries.insert(0, {
-                "id": entry_id_counter,
-                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "thumb_b64": "", "text": str(e)[:200],
-                "status": "error", "full_b64": "",
-            })
-            _push_list_update()
+            _update_entry(eid, status="error", text=str(e)[:200])
 
 
 def _update_entry(eid: int, **kwargs) -> None:
