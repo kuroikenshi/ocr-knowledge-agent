@@ -6,18 +6,20 @@ Flask + SSE real-time screenshot feedback viewer.
     → open http://localhost:8088
     → click "Capture" or press Ctrl+Alt+Shift+C
 """
-import base64
+import hashlib
 import io
 import json
 import logging
+import os
 import queue
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Optional
 
 import flask
-from flask import Flask, Response, request, jsonify
+from flask import Flask, Response, request, jsonify, send_file
 
 from config import load_config
 from window_monitor import get_foreground_window
@@ -29,15 +31,23 @@ logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
+# ── Disk cache ───────────────────────────────────────────────
+
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capturedCache")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
 # ── In-memory state ──────────────────────────────────────────
 
 MAX_ENTRIES = 50
+DEDUP_HASHES = 50  # remember last N image hashes for dedup
+
 entries: list = []
 sse_listeners: list = []
 entry_id_counter = 0
-ocr_ready = False           # becomes True after first get_ocr() succeeds
-hotkey_ok = False           # True if global hotkey registered successfully
-active_ocr_jobs = 0         # current number of OCR jobs running
+ocr_ready = False
+hotkey_ok = False
+active_ocr_jobs = 0
+_recent_hashes: list = []  # image hashes of recent captures for dedup
 
 
 def push_event(event_type: str, data: dict) -> None:
@@ -76,27 +86,43 @@ def ocr_worker() -> None:
         t.start()
 
 
+def _image_hash(img) -> str:
+    """Fast image hash for dedup — resize to tiny thumbnail then MD5."""
+    tiny = img.copy()
+    tiny.thumbnail((32, 32))
+    return hashlib.md5(tiny.tobytes()).hexdigest()
+
+
 def _run_one_ocr(eid: int, img) -> None:
     """Run OCR for one capture, then release the slot."""
     global active_ocr_jobs
     active_ocr_jobs += 1
+
     try:
-        # Thumbnail
-        thumb = img.copy()
-        ratio = 150 / img.width
-        thumb = thumb.resize((150, int(img.height * ratio)))
-        buf = io.BytesIO()
-        thumb.save(buf, format="JPEG", quality=55)
-        _update_entry(eid, thumb_b64=base64.b64encode(buf.getvalue()).decode(), status="ocr_ing")
+        file_id = uuid.uuid4().hex[:12]
+
+        # Check dedup BEFORE OCR
+        im_hash = _image_hash(img)
+        if im_hash in _recent_hashes:
+            _update_entry(eid, file_id=file_id, status="duplicate",
+                          text="(duplicate — skipped OCR)")
+            # Still save thumbnail so card has something to show
+            _save_images(img, file_id)
+            _ocr_slots.release()
+            active_ocr_jobs -= 1
+            return
+
+        _recent_hashes.append(im_hash)
+        if len(_recent_hashes) > DEDUP_HASHES:
+            _recent_hashes.pop(0)
+
+        # Save images to disk
+        _save_images(img, file_id)
+        _update_entry(eid, file_id=file_id, status="ocr_ing")
 
         # OCR
         text = ocr_image(img)
         _update_entry(eid, status="done", text=text[:500] if text else "(no text)")
-
-        # Full image for modal
-        buf2 = io.BytesIO()
-        img.save(buf2, format="JPEG", quality=80)
-        _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
 
         push_event("capture_done", {"id": eid})
 
@@ -106,6 +132,18 @@ def _run_one_ocr(eid: int, img) -> None:
     finally:
         active_ocr_jobs -= 1
         _ocr_slots.release()
+
+
+def _save_images(img, file_id: str) -> None:
+    """Save full and thumbnail images to disk under capturedCache/."""
+    # Thumbnail (150px wide)
+    thumb = img.copy()
+    ratio = 150 / img.width
+    thumb = thumb.resize((150, int(img.height * ratio)))
+    thumb.save(os.path.join(CACHE_DIR, f"{file_id}_thumb.jpg"), format="JPEG", quality=55)
+
+    # Full image (quality 80 — good enough for modal)
+    img.save(os.path.join(CACHE_DIR, f"{file_id}.jpg"), format="JPEG", quality=80)
 
 
 def capture_worker() -> None:
@@ -123,11 +161,12 @@ def capture_worker() -> None:
         entry_id_counter += 1
         eid = entry_id_counter
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        file_id = uuid.uuid4().hex[:12]
 
         # Create card immediately
         entries.insert(0, {
-            "id": eid, "time": now, "thumb_b64": "",
-            "text": "", "status": "capturing", "full_b64": "",
+            "id": eid, "time": now, "file_id": file_id,
+            "text": "", "status": "capturing",
         })
         if len(entries) > MAX_ENTRIES:
             entries.pop()
@@ -140,7 +179,8 @@ def capture_worker() -> None:
                 _update_entry(eid, status="error", text="Window capture failed")
                 continue
 
-            # Enqueue for single-threaded OCR (prevents CPU overload)
+            # Enqueue for OCR, mark as queued
+            _update_entry(eid, status="queued", text="")
             _ocr_jobs.put((eid, img))
 
         except Exception as e:
@@ -161,10 +201,9 @@ def _push_list_update() -> None:
     for e in entries[:MAX_ENTRIES]:
         data.append({
             "id": e["id"], "time": e["time"],
-            "thumb_b64": e.get("thumb_b64", ""),
+            "file_id": e.get("file_id", ""),
             "text": e.get("text", "")[:200],
             "status": e.get("status", "unknown"),
-            "full_b64": e.get("full_b64", ""),
         })
     push_event("list_update", {"entries": data})
 
@@ -234,10 +273,12 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
 .card .thumb .placeholder{color:#30363d;font-size:28px}
 .card .info{padding:12px 16px;flex:1;min-width:0}
 .card .info .time{font-size:12px;color:#8b949e;margin-bottom:4px}
-.card .info .text{font-size:13px;color:#c9d1d9;line-height:1.5;white-space:pre-wrap;word-break:break-all;max-height:72px;overflow:hidden}
+.card .info .text{font-size:13px;color:#c9d1d9;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .badge{font-size:11px;padding:2px 8px;border-radius:10px;display:inline-block;margin-bottom:6px;font-weight:bold}
 .badge-capturing{background:#1f2430;color:#8b949e}
+.badge-queued{background:#1f2430;color:#d2991d}
 .badge-ocr_ing{background:#1a2332;color:#58a6ff}
+.badge-duplicate{background:#1f2430;color:#6e7681}
 .badge-done{background:#1a2a1f;color:#3fb950}
 .badge-error{background:#2a1a1a;color:#f85149}
 .modal{display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.88);z-index:100;justify-content:center;align-items:center}
@@ -285,8 +326,8 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
 
 <script>
 let allEntries = [];
-const labels = {capturing:"Capturing...",ocr_ing:"OCR running...",done:"Done",error:"Failed"};
-const badgeCls = {capturing:"badge-capturing",ocr_ing:"badge-ocr_ing",done:"badge-done",error:"badge-error"};
+const labels = {capturing:"Capturing...",queued:"Queued...",ocr_ing:"OCR running...",duplicate:"Skipped (duplicate)",done:"Done",error:"Failed"};
+const badgeCls = {capturing:"badge-capturing",queued:"badge-queued",ocr_ing:"badge-ocr_ing",duplicate:"badge-duplicate",done:"badge-done",error:"badge-error"};
 
 function closeModal(){document.getElementById("modal").classList.remove("show");document.getElementById("modal-img").src=""}
 document.getElementById("modal").addEventListener("click",function(e){if(e.target===this)closeModal()});
@@ -294,8 +335,8 @@ document.addEventListener("keydown",function(e){if(e.key==="Escape")closeModal()
 
 function openModal(id){
   const e=allEntries.find(x=>x.id===id);
-  if(!e||!e.full_b64)return;
-  document.getElementById("modal-img").src="data:image/jpeg;base64,"+e.full_b64;
+  if(!e||!e.file_id)return;
+  document.getElementById("modal-img").src="/cache/"+e.file_id+".jpg";
   document.getElementById("modal-caption").textContent=e.time+" | "+(e.text||"").substring(0,120);
   document.getElementById("modal").classList.add("show");
 }
@@ -314,7 +355,7 @@ function render(){
   for(const e of allEntries.slice(0,50)){
     h+='<div class="card">'
       +'<div class="thumb" onclick="openModal('+e.id+')">'
-      +(e.thumb_b64?'<img src="data:image/jpeg;base64,'+e.thumb_b64+'">':'<span class="placeholder">...</span>')
+      +(e.file_id?'<img src="/cache/'+e.file_id+'_thumb.jpg">':'<span class="placeholder">...</span>')
       +'</div>'
       +'<div class="info">'
       +'<span class="badge '+(badgeCls[e.status]||"")+'">'+(labels[e.status]||e.status)+'</span>'
@@ -384,10 +425,9 @@ def stream():
         for e in entries[:MAX_ENTRIES]:
             current["entries"].append({
                 "id": e["id"], "time": e["time"],
-                "thumb_b64": e.get("thumb_b64", ""),
+                "file_id": e.get("file_id", ""),
                 "text": e.get("text", "")[:200],
                 "status": e.get("status", "unknown"),
-                "full_b64": e.get("full_b64", ""),
             })
         yield f"event: list_update\ndata: {json.dumps(current, ensure_ascii=False)}\n\n"
 
@@ -402,6 +442,15 @@ def stream():
     response.headers["Cache-Control"] = "no-cache"
     response.headers["X-Accel-Buffering"] = "no"
     return response
+
+
+@app.route("/cache/<path:filename>")
+def serve_cache(filename):
+    """Serve cached screenshot images from disk."""
+    path = os.path.join(CACHE_DIR, os.path.basename(filename))
+    if not os.path.exists(path):
+        return "not found", 404
+    return send_file(path, mimetype="image/jpeg")
 
 
 @app.route("/api/capture", methods=["POST"])
