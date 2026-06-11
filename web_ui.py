@@ -37,6 +37,7 @@ sse_listeners: list = []
 entry_id_counter = 0
 ocr_ready = False           # becomes True after first get_ocr() succeeds
 hotkey_ok = False           # True if global hotkey registered successfully
+active_ocr_jobs = 0         # current number of OCR jobs running
 
 
 def push_event(event_type: str, data: dict) -> None:
@@ -77,6 +78,8 @@ def ocr_worker() -> None:
 
 def _run_one_ocr(eid: int, img) -> None:
     """Run OCR for one capture, then release the slot."""
+    global active_ocr_jobs
+    active_ocr_jobs += 1
     try:
         # Thumbnail
         thumb = img.copy()
@@ -101,6 +104,7 @@ def _run_one_ocr(eid: int, img) -> None:
         logger.exception("OCR error")
         _update_entry(eid, status="error", text=str(e)[:200])
     finally:
+        active_ocr_jobs -= 1
         _ocr_slots.release()
 
 
@@ -167,6 +171,24 @@ def _push_list_update() -> None:
 
 # ── Global hotkey ────────────────────────────────────────────
 
+def cpu_monitor() -> None:
+    """Push CPU usage + active OCR count every second."""
+    import psutil
+    while True:
+        try:
+            cpu = psutil.cpu_percent(interval=0.1)
+            data = {
+                "cpu": round(cpu, 1),
+                "ocr_jobs": active_ocr_jobs,
+                "ocr_ready": ocr_ready,
+                "hotkey_ok": hotkey_ok,
+            }
+            push_event("cpu", data)
+        except Exception:
+            pass
+        time.sleep(1)
+
+
 def hotkey_listener() -> None:
     """Simple global hotkey using 'keyboard' library."""
     global hotkey_ok
@@ -228,6 +250,14 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
 .badge-ok{background:#1a2a1f;color:#3fb950;animation:none}
 .badge-warn{background:#2a1f1a;color:#d2991d;animation:none}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.4}}
+.cpu-meter{display:inline-flex;align-items:center;gap:6px;margin-right:12px}
+.cpu-bar-bg{display:inline-block;width:48px;height:10px;background:#21262d;border-radius:5px;overflow:hidden}
+.cpu-bar{display:block;height:100%;border-radius:5px;transition:width .3s,background .3s}
+.cpu-bar.low{background:#3fb950}
+.cpu-bar.mid{background:#d2991d}
+.cpu-bar.high{background:#f85149}
+.cpu-text{font-size:11px;color:#8b949e;width:32px;text-align:right}
+.ocr-jobs{font-size:10px;color:#58a6ff;min-width:18px;text-align:center}
 </style>
 </head>
 <body>
@@ -235,6 +265,11 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
 <div class="header">
   <h1>OCR Knowledge Agent <span id="ocr-badge" class="badge-pulse">loading OCR...</span></h1>
   <div class="actions">
+    <span id="cpu-meter" class="cpu-meter" title="CPU usage / active OCR jobs">
+      <span class="cpu-bar-bg"><span id="cpu-bar" class="cpu-bar" style="width:0%"></span></span>
+      <span id="cpu-text" class="cpu-text">--%</span>
+      <span id="ocr-jobs" class="ocr-jobs"></span>
+    </span>
     <span id="hotkey-hint" class="hint">Ctrl+Alt+Shift+C or</span>
     <button id="btn-capture" class="btn btn-capture" onclick="capture()" disabled>Please wait...</button>
   </div>
@@ -308,7 +343,19 @@ function updateStatus(data){
   }
 }
 
+function updateCPU(data){
+  const bar=document.getElementById("cpu-bar");
+  const txt=document.getElementById("cpu-text");
+  const jobs=document.getElementById("ocr-jobs");
+  bar.style.width=data.cpu+"%";
+  bar.className="cpu-bar "+(data.cpu<40?"low":data.cpu<70?"mid":"high");
+  txt.textContent=data.cpu+"%";
+  jobs.textContent=data.ocr_jobs>0?"x"+data.ocr_jobs:"";
+  if(data.ocr_ready!==undefined) updateStatus(data);
+}
+
 const es=new EventSource("/stream");
+es.addEventListener("cpu",function(e){updateCPU(JSON.parse(e.data))});
 es.addEventListener("status",function(e){updateStatus(JSON.parse(e.data))});
 es.addEventListener("list_update",function(e){allEntries=JSON.parse(e.data).entries;render()});
 es.addEventListener("capture_done",function(e){console.log("done:",JSON.parse(e.data).id)});
@@ -375,6 +422,9 @@ def main():
         logger.info("OCR model ready")
     except Exception as e:
         logger.error("OCR pre-load failed: %s", e)
+
+    # CPU monitor (pushes CPU% + active OCR count every 1s)
+    threading.Thread(target=cpu_monitor, daemon=True, name="CPUMonitor").start()
 
     # Hotkey thread
     threading.Thread(target=hotkey_listener, daemon=True, name="Hotkey").start()
