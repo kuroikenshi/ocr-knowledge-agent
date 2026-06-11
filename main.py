@@ -167,8 +167,7 @@ class KnowledgeAgent:
 
                 # OCR
                 ocr_lang = self.config.get("ocr", {}).get("lang", "ch")
-                use_angle = self.config.get("ocr", {}).get("use_doc_orientation_classify", True)
-                text = ocr_image(image, lang=ocr_lang, use_doc_orientation_classify=use_angle)
+                text = ocr_image(image, lang=ocr_lang)
 
                 if not text:
                     self.ui_queue.put({

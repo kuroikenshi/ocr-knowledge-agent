@@ -38,14 +38,15 @@ WS_EX_TOOLWINDOW = 0x00000080
 _ocr_instance = None
 
 
-def get_ocr(lang: str = "ch", use_doc_orientation_classify: bool = True):
-    """Lazy-load PaddleOCR 单例。"""
+def get_ocr(lang: str = "ch"):
+    """Lazy-load PaddleOCR v3 单例。"""
     global _ocr_instance
     if _ocr_instance is None:
         from paddleocr import PaddleOCR
         _ocr_instance = PaddleOCR(
+            use_textline_orientation=False,
             lang=lang,
-            use_doc_orientation_classify=use_doc_orientation_classify,
+            enable_mkldnn=False,  # CRITICAL: avoid oneDNN crash on Windows
         )
     return _ocr_instance
 
@@ -193,26 +194,28 @@ class OCRDebugOverlay:
             self.root.after(0, lambda: self._show_error(str(e)))
             return
 
-        # OCR
+        # OCR (v3 API)
         try:
-            ocr = get_ocr(lang="ch", use_doc_orientation_classify=True)
-            results = ocr.ocr(np.array(img))
+            ocr = get_ocr(lang="ch")
+            raw = ocr.predict(np.array(img))
         except Exception as e:
             self.root.after(0, lambda: self._show_error(f"OCR 错误: {e}"))
             return
 
-        if not results or not results[0]:
+        if not raw:
             self.root.after(0, lambda: self._show_result(0, "⚠️ 未识别到文字"))
             return
 
-        # 提取 bbox
+        # v3 format: raw[0] is dict with rec_texts, rec_scores, rec_polys
+        r = raw[0]
+        texts = r.get("rec_texts", [])
+        polys = r.get("rec_polys", [])
+
+        # 提取有效的 bbox（过滤空文本）
         bboxes: List[list] = []
-        for line_group in results[0]:
-            if line_group and len(line_group) >= 2:
-                bbox = line_group[0]
-                text = line_group[1][0]
-                if text and text.strip():
-                    bboxes.append(bbox)
+        for i, text in enumerate(texts):
+            if text and text.strip() and i < len(polys):
+                bboxes.append(polys[i])
 
         if not bboxes:
             self.root.after(0, lambda: self._show_result(0, "⚠️ 未识别到文字"))

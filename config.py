@@ -13,7 +13,7 @@ DEFAULTS: Dict[str, Any] = {
     },
     "ocr": {
         "lang": "ch",
-        "use_doc_orientation_classify": True,
+        "confidence_threshold": 0.3,
     },
     "filter": {
         "similarity_threshold": 0.9,
