@@ -56,41 +56,52 @@ def push_event(event_type: str, data: dict) -> None:
 _hotkey_queue: queue.Queue = queue.Queue()
 
 
-# ── OCR queue: one-at-a-time, prevents CPU overload ──────────
+# ── OCR queue: max 3 concurrent, prevents CPU overload ──────
 
 _ocr_jobs: queue.Queue = queue.Queue()
+_ocr_slots = threading.Semaphore(3)  # at most 3 OCR jobs at once
 
 
 def ocr_worker() -> None:
-    """Dedicated single OCR thread — only one inference at a time."""
+    """OCR thread worker — consumes from queue, up to 3 running concurrently."""
     while True:
         job = _ocr_jobs.get()
         if job is None:
             break
         eid, img = job
-        try:
-            # Thumbnail
-            thumb = img.copy()
-            ratio = 150 / img.width
-            thumb = thumb.resize((150, int(img.height * ratio)))
-            buf = io.BytesIO()
-            thumb.save(buf, format="JPEG", quality=55)
-            _update_entry(eid, thumb_b64=base64.b64encode(buf.getvalue()).decode(), status="ocr_ing")
 
-            # OCR
-            text = ocr_image(img)
-            _update_entry(eid, status="done", text=text[:500] if text else "(no text)")
+        _ocr_slots.acquire()  # wait for a free slot
+        t = threading.Thread(target=_run_one_ocr, args=(eid, img), daemon=True)
+        t.start()
 
-            # Full image for modal
-            buf2 = io.BytesIO()
-            img.save(buf2, format="JPEG", quality=80)
-            _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
 
-            push_event("capture_done", {"id": eid})
+def _run_one_ocr(eid: int, img) -> None:
+    """Run OCR for one capture, then release the slot."""
+    try:
+        # Thumbnail
+        thumb = img.copy()
+        ratio = 150 / img.width
+        thumb = thumb.resize((150, int(img.height * ratio)))
+        buf = io.BytesIO()
+        thumb.save(buf, format="JPEG", quality=55)
+        _update_entry(eid, thumb_b64=base64.b64encode(buf.getvalue()).decode(), status="ocr_ing")
 
-        except Exception as e:
-            logger.exception("OCR error")
-            _update_entry(eid, status="error", text=str(e)[:200])
+        # OCR
+        text = ocr_image(img)
+        _update_entry(eid, status="done", text=text[:500] if text else "(no text)")
+
+        # Full image for modal
+        buf2 = io.BytesIO()
+        img.save(buf2, format="JPEG", quality=80)
+        _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
+
+        push_event("capture_done", {"id": eid})
+
+    except Exception as e:
+        logger.exception("OCR error")
+        _update_entry(eid, status="error", text=str(e)[:200])
+    finally:
+        _ocr_slots.release()
 
 
 def capture_worker() -> None:
@@ -371,8 +382,8 @@ def main():
     # Capture worker thread (fast — just screenshots)
     threading.Thread(target=capture_worker, daemon=True, name="CaptureWorker").start()
 
-    # OCR worker thread (single — one inference at a time, prevents CPU overload)
-    threading.Thread(target=ocr_worker, daemon=True, name="OCRWorker").start()
+    # OCR dispatcher (feeds jobs to worker pool, max 3 concurrent via Semaphore)
+    threading.Thread(target=ocr_worker, daemon=True, name="OCRDispatcher").start()
 
     logger.info("Starting at http://localhost:8088")
     app.run(host="0.0.0.0", port=8088, debug=False, threaded=True)
