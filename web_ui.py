@@ -219,6 +219,7 @@ def cpu_monitor() -> None:
             data = {
                 "cpu": round(cpu, 1),
                 "ocr_jobs": active_ocr_jobs,
+                "ocr_queue": _ocr_jobs.qsize(),
                 "ocr_ready": ocr_ready,
                 "hotkey_ok": hotkey_ok,
             }
@@ -298,7 +299,8 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
 .cpu-bar.mid{background:#d2991d}
 .cpu-bar.high{background:#f85149}
 .cpu-text{font-size:11px;color:#8b949e;width:32px;text-align:right}
-.ocr-jobs{font-size:10px;color:#58a6ff;min-width:18px;text-align:center}
+.ocr-jobs{font-size:10px;color:#58a6ff;min-width:16px;text-align:center}
+.ocr-queue{font-size:10px;color:#d2991d;min-width:16px;text-align:center}
 </style>
 </head>
 <body>
@@ -310,6 +312,7 @@ body{font-family:"Microsoft YaHei",sans-serif;background:#0d1117;color:#c9d1d9;m
       <span class="cpu-bar-bg"><span id="cpu-bar" class="cpu-bar" style="width:0%"></span></span>
       <span id="cpu-text" class="cpu-text">--%</span>
       <span id="ocr-jobs" class="ocr-jobs"></span>
+      <span id="ocr-queue" class="ocr-queue"></span>
     </span>
     <span id="hotkey-hint" class="hint">Ctrl+Alt+Shift+C or</span>
     <button id="btn-capture" class="btn btn-capture" onclick="capture()" disabled>Please wait...</button>
@@ -388,10 +391,12 @@ function updateCPU(data){
   const bar=document.getElementById("cpu-bar");
   const txt=document.getElementById("cpu-text");
   const jobs=document.getElementById("ocr-jobs");
+  const queue=document.getElementById("ocr-queue");
   bar.style.width=data.cpu+"%";
   bar.className="cpu-bar "+(data.cpu<40?"low":data.cpu<70?"mid":"high");
   txt.textContent=data.cpu+"%";
   jobs.textContent=data.ocr_jobs>0?"x"+data.ocr_jobs:"";
+  queue.textContent=data.ocr_queue>0?"+"+data.ocr_queue:"";
   if(data.ocr_ready!==undefined) updateStatus(data);
 }
 
