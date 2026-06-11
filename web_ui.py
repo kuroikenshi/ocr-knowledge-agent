@@ -56,36 +56,45 @@ def push_event(event_type: str, data: dict) -> None:
 _hotkey_queue: queue.Queue = queue.Queue()
 
 
-def process_one_capture(eid: int, now: str, img, max_width: int) -> None:
-    """Process a single capture in its own thread so the worker stays responsive."""
-    try:
-        # Thumbnail
-        thumb = img.copy()
-        ratio = 150 / img.width
-        thumb = thumb.resize((150, int(img.height * ratio)))
-        buf = io.BytesIO()
-        thumb.save(buf, format="JPEG", quality=55)
-        thumb_b64 = base64.b64encode(buf.getvalue()).decode()
-        _update_entry(eid, thumb_b64=thumb_b64, status="ocr_ing")
+# ── OCR queue: one-at-a-time, prevents CPU overload ──────────
 
-        # OCR
-        text = ocr_image(img)
-        result_text = text[:500] if text else "(no text detected)"
-        _update_entry(eid, status="done", text=result_text)
+_ocr_jobs: queue.Queue = queue.Queue()
 
-        # Full image for modal
-        buf2 = io.BytesIO()
-        img.save(buf2, format="JPEG", quality=80)
-        _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
 
-        push_event("capture_done", {"id": eid})
+def ocr_worker() -> None:
+    """Dedicated single OCR thread — only one inference at a time."""
+    while True:
+        job = _ocr_jobs.get()
+        if job is None:
+            break
+        eid, img = job
+        try:
+            # Thumbnail
+            thumb = img.copy()
+            ratio = 150 / img.width
+            thumb = thumb.resize((150, int(img.height * ratio)))
+            buf = io.BytesIO()
+            thumb.save(buf, format="JPEG", quality=55)
+            _update_entry(eid, thumb_b64=base64.b64encode(buf.getvalue()).decode(), status="ocr_ing")
 
-    except Exception as e:
-        logger.exception("Capture error")
-        _update_entry(eid, status="error", text=str(e)[:200])
+            # OCR
+            text = ocr_image(img)
+            _update_entry(eid, status="done", text=text[:500] if text else "(no text)")
+
+            # Full image for modal
+            buf2 = io.BytesIO()
+            img.save(buf2, format="JPEG", quality=80)
+            _update_entry(eid, full_b64=base64.b64encode(buf2.getvalue()).decode())
+
+            push_event("capture_done", {"id": eid})
+
+        except Exception as e:
+            logger.exception("OCR error")
+            _update_entry(eid, status="error", text=str(e)[:200])
 
 
 def capture_worker() -> None:
+    """Fast capture loop — takes screenshot, enqueues for OCR, moves on."""
     global entry_id_counter
     config = load_config()
     max_width = config.get("capture", {}).get("max_image_width", 1920)
@@ -100,7 +109,7 @@ def capture_worker() -> None:
         eid = entry_id_counter
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # Push placeholder card immediately
+        # Create card immediately
         entries.insert(0, {
             "id": eid, "time": now, "thumb_b64": "",
             "text": "", "status": "capturing", "full_b64": "",
@@ -110,21 +119,14 @@ def capture_worker() -> None:
         _push_list_update()
 
         try:
-            # Capture screenshot (fast, ~100ms)
             hwnd = get_foreground_window()
             img = capture_window(hwnd, max_width=max_width)
             if img is None:
                 _update_entry(eid, status="error", text="Window capture failed")
                 continue
 
-            # Spawn thread for OCR+thumbnail (slow, ~5-10s)
-            # Worker stays free to handle next trigger
-            threading.Thread(
-                target=process_one_capture,
-                args=(eid, now, img, max_width),
-                daemon=True,
-                name=f"Capture-{eid}",
-            ).start()
+            # Enqueue for single-threaded OCR (prevents CPU overload)
+            _ocr_jobs.put((eid, img))
 
         except Exception as e:
             logger.exception("Capture error")
@@ -366,8 +368,11 @@ def main():
     # Hotkey thread
     threading.Thread(target=hotkey_listener, daemon=True, name="Hotkey").start()
 
-    # Capture worker thread
+    # Capture worker thread (fast — just screenshots)
     threading.Thread(target=capture_worker, daemon=True, name="CaptureWorker").start()
+
+    # OCR worker thread (single — one inference at a time, prevents CPU overload)
+    threading.Thread(target=ocr_worker, daemon=True, name="OCRWorker").start()
 
     logger.info("Starting at http://localhost:8088")
     app.run(host="0.0.0.0", port=8088, debug=False, threaded=True)
